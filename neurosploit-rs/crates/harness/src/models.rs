@@ -318,15 +318,16 @@ impl ChatClient {
             };
             format!("{}/chat/completions", base.trim_end_matches('/'))
         };
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": m.model,
-            "max_tokens": max_tokens_for(&m.model),
-            "temperature": temperature_for(),
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user}
             ]
         });
+        if let Some(obj) = body.as_object_mut() {
+            attach_sampling(obj, &m.model, "max_tokens");
+        }
         // A custom provider may need its own egress route or headers, so it
         // gets its own client. Built-ins share the one on self.
         let prof = crate::custom_providers::profile(
@@ -1149,12 +1150,138 @@ impl Default for ChatClient {
 /// Only the HTTP API path honours this; the subscription-CLI backends
 /// (`chat_claude_stream` / `chat_codex_stream`) drive agentic CLIs that expose
 /// no temperature knob.
+///
+/// Some Claude models reject the field entirely. Callers must omit it unless
+/// [`model_accepts_temperature`] is true — sending it is HTTP 400
+/// (`temperature is deprecated for this model`).
 fn temperature_for() -> f32 {
     std::env::var("NEUROSPLOIT_TEMPERATURE")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|&v| (0.0..=2.0).contains(&v))
         .unwrap_or(0.2)
+}
+
+/// Whether `model` still accepts a `temperature` sampling field.
+///
+/// Claude Opus 4.8 and the Claude 5.x line (opus/sonnet/haiku/fable/mythos,
+/// including dated snapshots and `anthropic/` or Bedrock prefixes) reject the
+/// field. Earlier models — `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`,
+/// and everything that is not that Claude generation — still accept it.
+/// `NEUROSPLOIT_TEMPERATURE` / `--temperature` applies only when this is true.
+fn model_accepts_temperature(model: &str) -> bool {
+    let id = normalized_model_id(model);
+    if is_opus_4_8(&id) {
+        return false;
+    }
+    !matches!(parse_claude_id(&id), Some(info) if info.major == 5)
+}
+
+/// Parsed `claude-<family>-<major>[-<minor>]` id. Legacy `claude-3-5-sonnet`
+/// ids are not this shape and return `None`.
+struct ClaudeId {
+    family: String,
+    major: u32,
+    minor: Option<u32>,
+}
+
+/// Lowercased model id with a provider route (`anthropic/…`, `z-ai/…`) removed
+/// and a leading `claude-` kept when the id is a Bedrock/Vertex name
+/// (`anthropic.claude-…`, `global.anthropic.claude-…`, `claude-…@date`).
+fn normalized_model_id(model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    let fam = m.rsplit('/').next().unwrap_or(&m);
+    let fam = fam.split('@').next().unwrap_or(fam);
+    if let Some(idx) = fam.rfind("claude-") {
+        fam[idx..].to_string()
+    } else {
+        fam.to_string()
+    }
+}
+
+fn parse_claude_id(id: &str) -> Option<ClaudeId> {
+    let rest = id.strip_prefix("claude-")?;
+    // `claude-3-5-sonnet-…` is the legacy shape; its leading number is not a family.
+    if rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut parts = rest.split('-');
+    let family = parts.next()?.to_string();
+    if family.is_empty() || !family.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let major_tok = parts.next()?;
+    let (major, minor_from_dot) = if let Some((maj, min)) = major_tok.split_once('.') {
+        (maj.parse().ok()?, parse_version_component(min))
+    } else {
+        (major_tok.parse().ok()?, None)
+    };
+    let minor = minor_from_dot.or_else(|| parts.next().and_then(parse_version_component));
+    Some(ClaudeId {
+        family,
+        major,
+        minor,
+    })
+}
+
+/// A minor version (`6`, `5`). Snapshot dates (`20251001`) are not minors.
+fn parse_version_component(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() >= 6 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn is_opus_4_8(id: &str) -> bool {
+    for needle in ["opus-4-8", "opus-4.8"] {
+        if let Some(pos) = id.find(needle) {
+            let next = id[pos + needle.len()..].chars().next();
+            if !matches!(next, Some(c) if c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Synchronous Messages API output ceiling for `model`.
+///
+/// Anthropic's published "128K" is `128000` (the API rejects `131072` with
+/// `max_tokens 131072 > 128000`) and "64K" is `64000`. Models with no known
+/// ceiling return [`u32::MAX`] so the requested budget is left alone.
+fn max_output_cap(model: &str) -> u32 {
+    let Some(info) = parse_claude_id(&normalized_model_id(model)) else {
+        return u32::MAX;
+    };
+    let family = info.family.as_str();
+    match (family, info.major, info.minor) {
+        // Haiku 4.5, Opus 4.5, and Sonnet 4.5.
+        ("haiku" | "opus" | "sonnet", 4, Some(5)) => 64_000,
+        // Opus 4.6+ / Sonnet 4.6+ (including Opus 4.8) and the whole 5.x line.
+        ("opus" | "sonnet", 4, Some(minor)) if minor >= 6 => 128_000,
+        (_, 5, _) => 128_000,
+        _ => u32::MAX,
+    }
+}
+
+/// Write `max_tokens` / `maxTokens` and, only when the model still accepts it,
+/// `temperature`. Both the OpenAI-compatible body and the Bedrock Converse
+/// `inferenceConfig` go through here so the two requests stay in lockstep.
+fn attach_sampling(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    model: &str,
+    max_key: &str,
+) {
+    obj.insert(
+        max_key.to_string(),
+        serde_json::json!(max_tokens_for(model)),
+    );
+    if model_accepts_temperature(model) {
+        obj.insert(
+            "temperature".to_string(),
+            serde_json::json!(temperature_for()),
+        );
+    }
 }
 
 /// Default output budget for a chat completion, keyed off the model family.
@@ -1165,43 +1292,48 @@ fn temperature_for() -> f32 {
 /// review, which inlines a whole source bundle — they routinely hit
 /// `finish_reason: "length"` with an empty `content`, surfacing as the
 /// "empty content" error. Give those families more headroom; leave the rest at
-/// the cheaper default. Override for all models with `NEUROSPLOIT_MAX_TOKENS`.
+/// the cheaper default. Override for all models with `NEUROSPLOIT_MAX_TOKENS`;
+/// the override is still clamped to [`max_output_cap`] so an oversized value
+/// cannot produce HTTP 400.
 pub(crate) fn max_tokens_for(model: &str) -> u32 {
-    if let Some(v) = std::env::var("NEUROSPLOIT_MAX_TOKENS")
+    let requested = if let Some(v) = std::env::var("NEUROSPLOIT_MAX_TOKENS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
     {
-        return v;
-    }
-    let m = model.to_ascii_lowercase();
-    // Strip a provider/route prefix like "anthropic/" or "z-ai/" so the family
-    // match works for OpenRouter/LiteLLM-style ids too.
-    let fam = m.rsplit('/').next().unwrap_or(&m);
-    let reasoning = fam.contains("glm")
-        || fam.contains("deepseek")
-        || fam.contains("qwen")
-        || fam.contains("kimi")
-        || fam.contains("reason")
-        || fam.contains("think")
-        || fam.contains("-r1")
-        || fam.contains("-r2")
-        // OpenAI o-series (o1/o3/o4…) and "sol" reasoning variants.
-        || fam.starts_with('o') && fam.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
-        || fam.contains("-sol");
-    // Anthropic Claude models produce ReAct chains + full JSON findings;
-    // 4096 truncates mid-JSON and loses every finding from the agent.
-    let claude_large = fam.starts_with("claude-");
-    // Go big. Output budget is the single most common cause of a truncated
-    // ReAct chain or a JSON findings block cut mid-object, and a re-run costs
-    // far more than the extra output tokens. These are ceilings, not usage:
-    // a model that answers in 800 tokens still bills 800. A provider with a
-    // lower hard limit can be pinned with NEUROSPLOIT_MAX_TOKENS.
-    if reasoning || claude_large {
-        131072
+        v
     } else {
-        65536
-    }
+        let m = model.to_ascii_lowercase();
+        // Strip a provider/route prefix like "anthropic/" or "z-ai/" so the family
+        // match works for OpenRouter/LiteLLM-style ids too.
+        let fam = m.rsplit('/').next().unwrap_or(&m);
+        let reasoning = fam.contains("glm")
+            || fam.contains("deepseek")
+            || fam.contains("qwen")
+            || fam.contains("kimi")
+            || fam.contains("reason")
+            || fam.contains("think")
+            || fam.contains("-r1")
+            || fam.contains("-r2")
+            // OpenAI o-series (o1/o3/o4…) and "sol" reasoning variants.
+            || fam.starts_with('o') && fam.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
+            || fam.contains("-sol");
+        // Anthropic Claude models produce ReAct chains + full JSON findings;
+        // 4096 truncates mid-JSON and loses every finding from the agent.
+        let claude_large = fam.starts_with("claude-");
+        // Go big. Output budget is the single most common cause of a truncated
+        // ReAct chain or a JSON findings block cut mid-object, and a re-run costs
+        // far more than the extra output tokens. These are ceilings, not usage:
+        // a model that answers in 800 tokens still bills 800. The result is then
+        // clamped to the model's real output cap (128000 for current Claude,
+        // 64000 for Haiku 4.5).
+        if reasoning || claude_large {
+            131072
+        } else {
+            65536
+        }
+    };
+    requested.min(max_output_cap(model))
 }
 
 /// Reassemble assistant text from a Server-Sent Events body — the streaming
@@ -1331,12 +1463,11 @@ impl ChatClient {
         let path = format!("/model/{}/converse", m.model);
         let url = format!("{endpoint}{path}");
 
+        let mut inference = serde_json::Map::new();
+        attach_sampling(&mut inference, &m.model, "maxTokens");
         let mut body = serde_json::json!({
             "messages": [{"role": "user", "content": [{"text": user}]}],
-            "inferenceConfig": {
-                "maxTokens": max_tokens_for(&m.model),
-                "temperature": temperature_for(),
-            }
+            "inferenceConfig": serde_json::Value::Object(inference),
         });
         if !system.trim().is_empty() {
             body["system"] = serde_json::json!([{"text": system}]);
@@ -1529,8 +1660,47 @@ mod response_tests {
     use super::*;
     use serde_json::json;
 
+    /// `NEUROSPLOIT_MAX_TOKENS` is process-global. Tests that read or write it
+    /// take this lock so a clamp override cannot leak into a sibling assertion.
+    fn max_tokens_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts an env var back even when an assertion panics. Declare it after the
+    /// lock guard so the value is restored before the lock is released.
+    struct RestoreEnv {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl RestoreEnv {
+        fn capture(key: &'static str) -> Self {
+            Self {
+                key,
+                prev: std::env::var(key).ok(),
+            }
+        }
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn sampling_body(model: &str, max_key: &str) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        attach_sampling(&mut obj, model, max_key);
+        serde_json::Value::Object(obj)
+    }
+
     #[test]
     fn zai_glm_catalog_and_cli_backend() {
+        let _lock = max_tokens_env_lock();
         // GLM must be offered in all requested versions and be drivable through
         // the Claude Code CLI (Z.ai devpack / cline / zcode).
         let z = providers().into_iter().find(|p| p.key == "zai").expect("zai provider");
@@ -1553,6 +1723,7 @@ mod response_tests {
 
     #[test]
     fn reasoning_models_get_more_headroom() {
+        let _lock = max_tokens_env_lock();
         for m in ["glm-5.3", "glm-4.6", "deepseek-v4.1", "z-ai/glm-5.3", "qwen3.8-max", "kimi-k3", "o3", "gpt-6-sol"] {
             assert_eq!(max_tokens_for(m), 131072, "{m} should be treated as reasoning-heavy");
         }
@@ -1560,6 +1731,7 @@ mod response_tests {
 
     #[test]
     fn plain_models_keep_default() {
+        let _lock = max_tokens_env_lock();
         for m in ["gpt-5.5", "gemini-3-pro", "grok-4.7", "meta-llama/llama-3.3-70b-instruct"] {
             assert_eq!(max_tokens_for(m), 65536, "{m} should keep the default cap");
         }
@@ -1567,25 +1739,145 @@ mod response_tests {
 
     #[test]
     fn claude_models_get_extended_output() {
-        for m in ["claude-opus-5-5", "anthropic/claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"] {
-            assert_eq!(max_tokens_for(m), 131072, "{m} should get 128k for ReAct+JSON output");
+        let _lock = max_tokens_env_lock();
+        let _restore = RestoreEnv::capture("NEUROSPLOIT_MAX_TOKENS");
+        std::env::remove_var("NEUROSPLOIT_MAX_TOKENS");
+
+        // Current Claude generations publish a 128000 synchronous cap. The
+        // uncapped budget is 131072, which the API rejects.
+        for m in [
+            "claude-opus-5-5",
+            "anthropic/claude-opus-4-8",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-fable-5-2",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+        ] {
+            assert_eq!(max_tokens_for(m), 128000, "{m} should be clamped to 128000");
         }
+        // Haiku 4.5 (alias and dated snapshot) caps at 64000.
+        assert_eq!(max_tokens_for("claude-haiku-4-5"), 64000);
+        assert_eq!(max_tokens_for("claude-haiku-4-5-20251001"), 64000);
+
+        // An oversized override is still clamped; a value under the cap is kept.
+        // Non-Claude models have no Anthropic ceiling, so 131072 survives.
+        std::env::set_var("NEUROSPLOIT_MAX_TOKENS", "131072");
+        assert_eq!(
+            max_tokens_for("claude-sonnet-4-6"),
+            128000,
+            "131072 requested for claude-sonnet-4-6 must clamp to 128000"
+        );
+        assert_eq!(
+            max_tokens_for("glm-5.3"),
+            131072,
+            "glm keeps an explicit 131072 override"
+        );
+        std::env::set_var("NEUROSPLOIT_MAX_TOKENS", "4096");
+        assert_eq!(
+            max_tokens_for("claude-sonnet-4-6"),
+            4096,
+            "under-cap override is preserved"
+        );
+        assert_eq!(
+            max_tokens_for("claude-haiku-4-5"),
+            4096,
+            "under-cap override is preserved"
+        );
     }
 
     #[test]
     fn temperature_defaults_and_overrides() {
         // Env var drives the whole process, so keep this test self-contained and
         // restore the prior value to avoid cross-test interference.
-        let prev = std::env::var("NEUROSPLOIT_TEMPERATURE").ok();
+        // Sampling bodies also read NEUROSPLOIT_MAX_TOKENS; hold that lock too.
+        let _lock = max_tokens_env_lock();
+        let _restore = RestoreEnv::capture("NEUROSPLOIT_TEMPERATURE");
 
         std::env::remove_var("NEUROSPLOIT_TEMPERATURE");
         assert_eq!(temperature_for(), 0.2, "default temperature");
 
+        // Opus 4.8 and the 5.x line omit temperature. Sonnet 4.6 and Haiku 4.5
+        // still send it. Both the chat-completions key and the Bedrock
+        // `maxTokens` key use the same helper.
+        for model in [
+            "claude-opus-4-8",
+            "anthropic/claude-opus-4-8",
+            "anthropic.claude-opus-4-8",
+            "claude-sonnet-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-opus-5-5",
+            "claude-fable-5-2",
+            "us.anthropic.claude-sonnet-5-5",
+        ] {
+            assert!(
+                !model_accepts_temperature(model),
+                "{model} rejects temperature"
+            );
+            assert!(
+                sampling_body(model, "max_tokens")
+                    .get("temperature")
+                    .is_none(),
+                "{model} chat body omits temperature"
+            );
+            assert!(
+                sampling_body(model, "maxTokens")
+                    .get("temperature")
+                    .is_none(),
+                "{model} bedrock body omits temperature"
+            );
+        }
+        for model in [
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-6",
+            "glm-5.3",
+        ] {
+            assert!(
+                model_accepts_temperature(model),
+                "{model} accepts temperature"
+            );
+            let body = sampling_body(model, "max_tokens");
+            assert_eq!(
+                body.get("temperature").and_then(|v| v.as_f64()),
+                Some(f64::from(temperature_for())),
+                "{model} chat body includes temperature"
+            );
+        }
+
         std::env::set_var("NEUROSPLOIT_TEMPERATURE", "0.0");
         assert_eq!(temperature_for(), 0.0, "deterministic override");
+        assert_eq!(
+            sampling_body("claude-sonnet-4-6", "max_tokens")
+                .get("temperature")
+                .and_then(|v| v.as_f64()),
+            Some(f64::from(temperature_for())),
+            "override is sent when the model accepts temperature"
+        );
+        assert!(
+            sampling_body("claude-opus-4-8", "max_tokens")
+                .get("temperature")
+                .is_none(),
+            "override must not reintroduce temperature on opus-4-8"
+        );
 
         std::env::set_var("NEUROSPLOIT_TEMPERATURE", "0.7");
         assert_eq!(temperature_for(), 0.7, "exploratory override");
+        assert_eq!(
+            sampling_body("claude-sonnet-4-6", "maxTokens")
+                .get("temperature")
+                .and_then(|v| v.as_f64()),
+            Some(f64::from(temperature_for())),
+            "exploratory override reaches the bedrock sampling block"
+        );
+        assert!(
+            sampling_body("claude-sonnet-5-5", "max_tokens")
+                .get("temperature")
+                .is_none(),
+            "5.x model still omits temperature when an override is set"
+        );
 
         // Out-of-range and garbage fall back to the default.
         std::env::set_var("NEUROSPLOIT_TEMPERATURE", "2.5");
@@ -1594,11 +1886,6 @@ mod response_tests {
         assert_eq!(temperature_for(), 0.2, "below range → default");
         std::env::set_var("NEUROSPLOIT_TEMPERATURE", "hot");
         assert_eq!(temperature_for(), 0.2, "unparseable → default");
-
-        match prev {
-            Some(v) => std::env::set_var("NEUROSPLOIT_TEMPERATURE", v),
-            None => std::env::remove_var("NEUROSPLOIT_TEMPERATURE"),
-        }
     }
 
     #[test]
