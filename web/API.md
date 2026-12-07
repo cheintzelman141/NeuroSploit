@@ -150,6 +150,11 @@ Body:
 
 ### Target auth (`auth` / `roles`)
 
+`auth` is one header line (`Authorization: Bearer …`, `Authorization: Basic …`, or
+`Cookie: …`). A `creds.yaml` may instead use a `basic:` block (`username` / `password`),
+`bearer`, `jwt`, `cookie`, or a `login:` flow — see `neurosploit-rs/creds.example.yaml`.
+The CLI also accepts `--basic-user`/`--basic-pass`, `--bearer`, `--cookie`, and `--auth`.
+
 If `creds` is omitted and either `auth` or `roles` is set, the server writes a minimal
 `creds.yaml`-compatible file (matching `neurosploit-rs/creds.example.yaml`'s schema) to
 `os.tmpdir()/neurosploit-web/<job-id>.creds.yaml` and passes it via `--creds`. An explicit `creds`

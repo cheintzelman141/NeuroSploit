@@ -9,13 +9,23 @@
 
 # ── Web auth: single identity (pick one) ─────────────────────────────────────
 jwt: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoiYWRtaW4ifQ.signature
+# bearer: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoiYWRtaW4ifQ.signature
 # header: "X-Api-Key: 0123456789abcdef"
 # cookie: "session=deadbeef; role=admin"
+
+# HTTP basic (username + password). Equivalent CLI:
+#   neurosploit run <url> --basic-user alice --basic-pass "$PASS"
+# or: NEUROSPLOIT_BASIC_USER / NEUROSPLOIT_BASIC_PASSWORD
+# basic:
+#   username: alice
+#   password: secret
 
 # ── OR an automated login flow (harness performs it, captures the session) ───
 login:
   url: http://localhost:8080/login
   method: POST
+  content: form          # or json — posts {"username","password"} and reads access_token
+  # page: http://localhost:8080/login   # GET this first when the CSRF form is not `url`
   username_field: username
   password_field: password
   username: admin

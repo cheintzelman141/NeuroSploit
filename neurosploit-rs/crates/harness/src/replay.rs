@@ -133,8 +133,21 @@ impl ReplayEngine {
             rb = rb.body(req.body.clone());
         }
 
+        // Build, then re-insert the request's own headers so they replace a
+        // session default of the same name (an identity pair must not also send
+        // the primary session's Authorization).
+        let mut http_req = rb.build().map_err(|e| ReplayError::Transport(e.to_string()))?;
+        for (k, v) in &req.headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::try_from(k.as_str()),
+                reqwest::header::HeaderValue::try_from(v.as_str()),
+            ) {
+                http_req.headers_mut().insert(name, val);
+            }
+        }
+
         let started = Instant::now();
-        let resp = rb.send().await.map_err(|e| ReplayError::Transport(e.to_string()))?;
+        let resp = self.client.execute(http_req).await.map_err(|e| ReplayError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
         for (k, v) in resp.headers().iter() {

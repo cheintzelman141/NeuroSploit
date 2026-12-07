@@ -76,6 +76,17 @@ neurosploit host 10.0.0.5 --subscription --model anthropic:claude-opus-4-8 -v
 neurosploit-web --open  # → http://localhost:4173  (from a checkout: cd web && npm start)
 ```
 
+Authenticated targets (the harness sends the credential on its own HTTP client and on `curl`):
+
+```bash
+neurosploit run https://app.example/ --basic-user alice --basic-pass "$PASS"
+neurosploit run https://app.example/ --bearer "$TOKEN"
+neurosploit run https://app.example/ --cookie "session=abc"
+neurosploit run https://app.example/ --creds creds.yaml   # jwt, basic, cookie, or a login: flow
+```
+
+The same values can come from the environment (`NEUROSPLOIT_AUTH`, `NEUROSPLOIT_BEARER`, `NEUROSPLOIT_COOKIE`, `NEUROSPLOIT_BASIC_USER` + `NEUROSPLOIT_BASIC_PASSWORD`). Flags win over `creds.yaml`, which wins over the environment. Secrets are not printed; reports still redact them. See `neurosploit-rs/creds.example.yaml`.
+
 ---
 
 ## Modes

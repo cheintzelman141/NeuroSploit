@@ -73,6 +73,9 @@ pub struct SandboxConfig {
     /// Extra `-e KEY=VALUE` pairs — the proxy and transport env, so commands in
     /// the container take the same route as the harness.
     pub env: Vec<(String, String)>,
+    /// Extra `-v host:container` mounts. Used to share the curl config directory
+    /// that holds the target session, at the same path `CURL_HOME` names.
+    pub extra_mounts: Vec<(String, String)>,
     /// Seconds a single command may run before it is killed.
     pub command_timeout: u64,
     /// Pull the image if it is missing (off in air-gapped labs).
@@ -86,6 +89,7 @@ impl Default for SandboxConfig {
             name: "neurosploit-kali".into(),
             workdir: None,
             env: Vec::new(),
+            extra_mounts: Vec::new(),
             command_timeout: 300,
             auto_pull: true,
         }
@@ -192,6 +196,10 @@ impl Sandbox {
         for (k, v) in &self.cfg.env {
             argv.push("-e".into());
             argv.push(format!("{k}={v}"));
+        }
+        for (host, cont) in &self.cfg.extra_mounts {
+            argv.push("-v".into());
+            argv.push(format!("{host}:{cont}"));
         }
         argv.push(self.cfg.image.clone());
         argv.push("sleep".into());
@@ -408,6 +416,18 @@ mod tests {
         assert!(!argv.contains("/var/run/docker.sock"), "mounting the socket is container escape");
         assert!(argv.contains("--network bridge"));
         assert!(argv.contains("no-new-privileges"));
+    }
+
+    #[test]
+    fn create_mounts_an_extra_host_path_for_the_curl_session() {
+        let mut s = sandbox();
+        s.cfg.extra_mounts.push(("/tmp/neurosploit-curl-1".into(), "/tmp/neurosploit-curl-1".into()));
+        let argv = s.create_argv().join(" ");
+        assert!(
+            argv.contains("-v /tmp/neurosploit-curl-1:/tmp/neurosploit-curl-1"),
+            "curl inside the sandbox has to see the same CURL_HOME the host wrote"
+        );
+        assert!(!argv.contains("/var/run/docker.sock"));
     }
 
     #[test]

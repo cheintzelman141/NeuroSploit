@@ -1026,13 +1026,18 @@ small YAML subset — flat `key: value` plus one-level nested blocks (2-space in
 ```yaml
 # --- pick one ---
 jwt: eyJhbGciOi...                 # → Authorization: Bearer <jwt>
+# bearer: eyJhbGciOi...            # same as jwt
 # header: "X-Api-Key: abc123"      # any raw header, sent as-is
 # cookie: "session=deadbeef"       # → Cookie: session=deadbeef
+# basic:                           # → Authorization: Basic base64(user:pass)
+#   username: alice
+#   password: secret
 
 # --- OR an automated login the harness performs (real HTTP) to capture a session ---
 login:
   url: http://localhost:8080/login
   method: POST
+  content: form                    # or json
   username_field: username
   password_field: password
   username: admin
@@ -1040,9 +1045,24 @@ login:
   success: Logout                  # text shown on a successful login
 ```
 
-- `jwt`/`header`/`cookie` are used as-is.
+- `jwt` / `bearer` / `header` / `cookie` / `basic` are sent on every harness
+  request (probe, replay) and on `curl`. The raw value is not printed.
 - A `login:` block is **executed** (real HTTP) to capture a live session
-  cookie/token; if it fails, agents are told to authenticate themselves.
+  cookie/token. A form POST first GETs the page and replays hidden CSRF
+  fields. `content: json` posts JSON and reads `access_token` (including under
+  `data`). If login fails, agents are told to authenticate themselves without
+  the password being written to the console.
+- The same shapes exist as flags and environment variables. Precedence is
+  flags, then this file, then the environment:
+
+```bash
+neurosploit run https://app.example --basic-user alice --basic-pass "$PASS"
+neurosploit run https://app.example --bearer "$TOKEN"
+neurosploit run https://app.example --cookie "session=abc"
+neurosploit run https://app.example --auth "X-Api-Key: abc123"
+# NEUROSPLOIT_AUTH, NEUROSPLOIT_BEARER, NEUROSPLOIT_COOKIE,
+# NEUROSPLOIT_BASIC_USER + NEUROSPLOIT_BASIC_PASSWORD
+```
 
 ### 9.2 Multiple identities — access-control testing (IDOR / BOLA / BFLA / privesc)
 
@@ -1383,7 +1403,11 @@ Common flags (run / greybox / host / tui):
 --model provider:model   repeatable; 1st = primary, rest = failover + voting jury
 --subscription           use local CLI login instead of an API key
 --mcp                    enable Playwright MCP browser (subscription path)
---creds <file.yaml>      jwt/header/cookie/login + ssh/windows credentials
+--creds <file.yaml>      jwt/bearer/header/cookie/basic/login + ssh/windows credentials
+--auth "<Header: v>"     raw target header (a bare token is sent as Bearer)
+--bearer <token>         Authorization: Bearer <token>
+--cookie "<k=v>"         Cookie header for the target session
+--basic-user / --basic-pass   HTTP Basic (prefer env vars so the password stays out of the shell history)
 --focus "<text>"         steer agent selection & execution
 --vote-n <n>             validator votes per finding (default 3)
 --max-agents <n>         cap agents (0 = all matching)

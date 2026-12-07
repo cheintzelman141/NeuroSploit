@@ -53,6 +53,7 @@ pub async fn run_reactive(
     pool: &ModelPool,
     tx: Sender<String>,
 ) -> RunOutput {
+    crate::pipeline::engage_session(&cfg, &tx).await;
     let _ = tx.send("[reactive] starting event-driven engine".into()).await;
 
     // --- Setup workdir ---
