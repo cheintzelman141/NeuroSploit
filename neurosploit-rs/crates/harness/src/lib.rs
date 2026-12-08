@@ -97,6 +97,7 @@ pub mod report;
 pub mod resilience;
 pub mod rl;
 pub mod sandbox;
+pub mod session;
 pub mod sarif;
 pub mod skill;
 pub mod scope;

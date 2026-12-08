@@ -359,6 +359,23 @@ fn compact_graph_block(graph_dir: &std::path::Path, dg: &crate::exploration_grap
     s
 }
 
+/// Install the target session (or clear a previous engagement's) before any
+/// harness HTTP client is built. Logs the kind of credential, never the value.
+pub(crate) async fn engage_session(cfg: &RunConfig, tx: &Sender<String>) {
+    match crate::session::sync(cfg.auth.as_deref()) {
+        Err(e) => {
+            let _ = tx.send(format!("⚠ target auth not attached: {e}")).await;
+        }
+        Ok(()) => {
+            if let Some(sum) = crate::session::summary() {
+                let _ = tx.send(format!(
+                    "🔐 authenticated session active ({sum}) — harness HTTP and curl will send it; the value is not logged"
+                )).await;
+            }
+        }
+    }
+}
+
 /// Operator directives (focus instructions + auth material) prepended to
 /// recon/exploit prompts so the engagement is steered as the user asked.
 fn operator_directives(cfg: &RunConfig) -> String {
@@ -397,7 +414,13 @@ fn operator_directives(cfg: &RunConfig) -> String {
     // Extra layer on top of scope.rs: it can only restrict, never authorize.
     s.push_str(&operator_constraints(cfg).prompt_block());
     if let Some(auth) = cfg.auth.as_deref().filter(|x| !x.trim().is_empty()) {
-        s.push_str(&format!("AUTHENTICATION — test as an authenticated user; send this with each request: {auth}\n"));
+        let kind = crate::session::describe_line(auth);
+        s.push_str(&format!(
+            "AUTHENTICATION — test as an authenticated user. A {kind} is already attached to every request the harness makes \
+             (probe, replay, validation fetches) and to curl via CURL_HOME. When you use a client that does not read curl's config \
+             (python requests, ffuf, httpx, nuclei), send this header on every request: {auth}\n\
+             Do not copy the credential into findings, evidence, command transcripts, or screenshots.\n"
+        ));
     }
     // Operator-supplied API collection (Postman/OpenAPI/HAR): inject the known
     // endpoints as surface to test directly. Parse errors are reported once at
@@ -2021,6 +2044,7 @@ fn tool_run_cfg(cfg: &RunConfig) -> crate::toolbox::ToolRunConfig {
 
 pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     pool.set_token_limit(cfg.budget.token_limit);
 
     // A broad DEFAULT objective for a black-box web engagement when the operator
@@ -2249,10 +2273,16 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
         let mut sc = crate::sandbox::SandboxConfig::default();
         if !image.trim().is_empty() { sc = sc.with_image(image); }
         if let Some(w) = cfg.workdir.as_deref() { sc = sc.mounting(w); }
-        let proxy_env: Vec<(String,String)> = std::env::var("NEUROSPLOIT_PROXY").ok()
+        let mut proxy_env: Vec<(String,String)> = std::env::var("NEUROSPLOIT_PROXY").ok()
             .filter(|v| !v.is_empty())
             .map(|p| vec![("HTTP_PROXY".into(), p.clone()), ("HTTPS_PROXY".into(), p)])
             .unwrap_or_default();
+        // The container does not inherit the host's CURL_HOME file unless the
+        // directory is mounted at the same path the variable names.
+        if let Some(home) = crate::session::curl_home() {
+            proxy_env.push(("CURL_HOME".into(), home.clone()));
+            sc.extra_mounts.push((home.clone(), home));
+        }
         sc = sc.with_env(proxy_env);
         match crate::sandbox::Sandbox::new(sc) {
             Ok(sb) => match sb.ensure().await {
@@ -3513,6 +3543,7 @@ async fn exploration_loop(
 /// White-box engagement: analyse a repository's source for vulnerabilities.
 pub async fn run_whitebox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     let _ = tx.send(format!("WHITEBOX · repo: {} · {} code agents · models: {}", cfg.target, lib.code.len(),
         pool.candidates.iter().map(|m| m.label()).collect::<Vec<_>>().join(", "))).await;
 
@@ -3727,6 +3758,7 @@ fn whitebox_user_prompt(ag: &Agent, ctx: &str) -> String {
 /// (with credentials/auth so testing is authenticated).
 pub async fn run_greybox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     let repo = cfg.repo.clone().unwrap_or_default();
     let _ = tx.send(format!("GREYBOX · live: {} · repo: {} · {} code agents",
         cfg.target, repo, lib.code.len())).await;
@@ -7471,6 +7503,7 @@ const CONTAINER_TOOLING: &str = "TOOLING (all read-only, provision on demand, ti
 /// the host pipeline; the target is an image ref and the agent set is `container`.
 pub async fn run_container(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     // The SBOM lands next to the run's pocs.
     if let Some(w) = cfg.workdir.as_deref() { let _ = std::fs::create_dir_all(std::path::Path::new(w).join("sbom")); }
     let _ = tx.send(format!("CONTAINER - image: {} - {} container agents - models: {}", cfg.target, lib.container.len(),
@@ -7689,6 +7722,7 @@ const MOBILE_TOOLING: &str = "TOOLING (all HEADLESS; provision on demand, time-b
 /// and the agent set is `mobile`.
 pub async fn run_mobile(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     let _ = tx.send(format!("MOBILE/BINARY - artifact: {} - {} mobile agents - models: {}", cfg.target, lib.mobile.len(),
         pool.candidates.iter().map(|m| m.label()).collect::<Vec<_>>().join(", "))).await;
 
@@ -7864,6 +7898,7 @@ const HOST_TOOLING: &str = "TOOLING (best on Kali): nmap/rustscan (ports), netex
 /// agents. Mirrors the web pipeline but selects from the `infra` agent set.
 pub async fn run_host(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     let _ = tx.send(format!("HOST · target: {} · {} infra agents · models: {}", cfg.target, lib.infra.len(),
         pool.candidates.iter().map(|m| m.label()).collect::<Vec<_>>().join(", "))).await;
 
@@ -9000,6 +9035,7 @@ input/output channels, auth, rate limits, and any exposed config/endpoints. Map 
 /// endpoint → validate → chain → report (OWASP LLM Top 10, MCP risks).
 pub async fn run_ai(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     // Live-endpoint AI agents (skill_* audit agents run in the white-box skills flow).
     let agents: Vec<Agent> = lib.ai.iter().filter(|a| !a.name.starts_with("skill_") && !a.name.starts_with("n8n")).cloned().collect();
     let _ = tx.send(format!("AI engagement · {} AI agent(s) (OWASP LLM Top 10 + MCP) · models: {} · vote_n={}",
@@ -9106,6 +9142,7 @@ pub async fn run_ai(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<
 /// audit with the skill/plugin agents (insecure design, injection surface, secrets).
 pub async fn run_skills_audit(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     pool.set_progress(tx.clone());
+    engage_session(&cfg, &tx).await;
     let agents: Vec<Agent> = lib.ai.iter().filter(|a| a.name.starts_with("skill_") || a.name.starts_with("n8n")).cloned().collect();
     let path = Path::new(&cfg.target);
     // A single .md file or a whole folder of skill files.

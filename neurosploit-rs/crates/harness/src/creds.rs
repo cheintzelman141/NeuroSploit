@@ -8,11 +8,16 @@
 //! Example `creds.yaml`:
 //! ```yaml
 //! jwt: eyJhbGciOi...                 # → Authorization: Bearer <jwt>
+//! # bearer: eyJhbGciOi...            # same as jwt
 //! # header: "X-Api-Key: abc123"      # raw header (alternative)
 //! # cookie: "session=deadbeef"       # → Cookie: session=deadbeef
+//! # basic:                         # → Authorization: Basic base64(user:pass)
+//! #   username: alice
+//! #   password: secret
 //! login:
 //!   url: http://app/login
 //!   method: POST
+//!   content: form                  # or json
 //!   username_field: uid
 //!   password_field: passw
 //!   username: admin
@@ -50,6 +55,11 @@ pub struct Login {
     pub username: String,
     pub password: String,
     pub success: String,
+    /// `form` (default) or `json`.
+    pub content: String,
+    /// Page to GET before the POST, for a CSRF cookie and hidden fields.
+    /// Empty means `url`.
+    pub page: String,
 }
 
 /// SSH credentials for Linux host testing.
@@ -110,6 +120,8 @@ pub struct Identity {
     pub header: String,           // raw header, e.g. "X-Api-Key: abc"
     pub cookie: String,           // → Cookie: <cookie>
     pub apikey: String,           // → X-Api-Key: <apikey> (unless it contains ':')
+    /// HTTP basic as `user:password` (password may itself contain colons).
+    pub basic: String,
     pub login_url: String,        // login endpoint (agent authenticates itself)
     pub username: String,
     pub password: String,
@@ -146,6 +158,13 @@ impl Identity {
         if !self.jwt.is_empty() { return Some(format!("Authorization: Bearer {}", self.jwt)); }
         if !self.apikey.is_empty() {
             return Some(if self.apikey.contains(':') { self.apikey.clone() } else { format!("X-Api-Key: {}", self.apikey) });
+        }
+        if !self.basic.is_empty() {
+            if let Some(h) = basic_userpass(&self.basic) { return Some(h); }
+        }
+        // username + password and no login URL is HTTP basic, not a form login.
+        if self.login_url.is_empty() && !self.username.is_empty() && !self.password.is_empty() {
+            return Some(crate::session::basic_authorization(&self.username, &self.password));
         }
         if !self.cookie.is_empty() { return Some(format!("Cookie: {}", self.cookie)); }
         None
@@ -210,6 +229,9 @@ pub struct Creds {
     pub jwt: Option<String>,
     pub header: Option<String>,
     pub cookie: Option<String>,
+    /// HTTP basic username. Paired with [`Self::basic_pass`].
+    pub basic_user: Option<String>,
+    pub basic_pass: Option<String>,
     pub login: Option<Login>,
     pub ssh: Option<Ssh>,
     pub win: Option<Win>,
@@ -229,7 +251,8 @@ impl Creds {
         let mut win = Win::default();
         let mut cloud = Cloud::default();
         let mut samples = SampleValues::default();
-        let (mut have_login, mut have_ssh, mut have_win) = (false, false, false);
+        let (mut basic_user, mut basic_pass) = (String::new(), String::new());
+        let (mut have_login, mut have_ssh, mut have_win, mut have_basic) = (false, false, false, false);
         let mut roles: Vec<Identity> = Vec::new();
         let mut cur_role = 0usize;
         let mut block = ""; // "", "login", "ssh", "windows", "aws", "gcp", "azure", "role"
@@ -247,6 +270,7 @@ impl Creds {
             if v.is_empty() && !indented {
                 block = match k.as_str() {
                     "login" => { have_login = true; "login" }
+                    "basic" => { have_basic = true; "basic" }
                     "ssh" => { have_ssh = true; "ssh" }
                     "windows" | "win" | "ad" => { have_win = true; "windows" }
                     "aws" => "aws",
@@ -269,6 +293,13 @@ impl Creds {
                         "username" | "user" => login.username = v,
                         "password" | "pass" => login.password = v,
                         "success" => login.success = v,
+                        "content" | "format" | "body" | "type" => login.content = v.to_lowercase(),
+                        "page" | "form_url" | "csrf_url" => login.page = v,
+                        _ => {}
+                    },
+                    "basic" => match k.as_str() {
+                        "username" | "user" => { basic_user = v; }
+                        "password" | "pass" => { basic_pass = v; }
                         _ => {}
                     },
                     "ssh" => match k.as_str() {
@@ -309,10 +340,11 @@ impl Creds {
                     },
                     "role" => if let Some(r) = roles.get_mut(cur_role) {
                         match k.as_str() {
-                            "jwt" | "token" => r.jwt = v,
+                            "jwt" | "token" | "bearer" => r.jwt = strip_bearer(&v),
                             "header" => r.header = v,
                             "cookie" => r.cookie = v,
                             "apikey" | "api_key" | "key" => r.apikey = v,
+                            "basic" => r.basic = v,
                             "login" | "url" | "login_url" => r.login_url = v,
                             "username" | "user" => r.username = v,
                             "password" | "pass" => r.password = v,
@@ -335,13 +367,26 @@ impl Creds {
             }
             block = "";
             match k.as_str() {
-                "jwt" | "token" => c.jwt = Some(v),
+                "jwt" | "token" | "bearer" => c.jwt = Some(strip_bearer(&v)),
                 "header" => c.header = Some(v),
-                "cookie" => c.cookie = Some(v),
+                "cookie" => c.cookie = Some(strip_cookie_prefix(&v)),
+                "basic" => {
+                    have_basic = true;
+                    if let Some((u, p)) = v.split_once(':') {
+                        basic_user = u.to_string();
+                        basic_pass = p.to_string();
+                    }
+                }
+                "basic_user" | "basic_username" => { have_basic = true; basic_user = v; }
+                "basic_pass" | "basic_password" => { have_basic = true; basic_pass = v; }
                 _ => {}
             }
         }
         if have_login && !login.url.is_empty() { c.login = Some(login); }
+        if have_basic && !basic_user.is_empty() && !basic_pass.is_empty() {
+            c.basic_user = Some(basic_user);
+            c.basic_pass = Some(basic_pass);
+        }
         if have_ssh && !ssh.host.is_empty() { c.ssh = Some(ssh); }
         if have_win && !win.host.is_empty() { c.win = Some(win); }
         if !cloud.is_empty() { c.cloud = Some(cloud); }
@@ -352,6 +397,7 @@ impl Creds {
         c.roles = roles;
         c.samples = samples;
         if c.jwt.is_none() && c.header.is_none() && c.cookie.is_none()
+            && c.basic_user.is_none()
             && c.login.is_none() && c.ssh.is_none() && c.win.is_none() && c.cloud.is_none()
             && c.roles.is_empty() {
             return None;
@@ -494,6 +540,11 @@ impl Creds {
         if let Some(ck) = &self.cookie {
             return Some(format!("Cookie: {ck}"));
         }
+        if let (Some(u), Some(p)) = (&self.basic_user, &self.basic_pass) {
+            if !u.is_empty() {
+                return Some(crate::session::basic_authorization(u, p));
+            }
+        }
         None
     }
 
@@ -501,66 +552,186 @@ impl Creds {
     pub fn login_instruction(&self) -> Option<String> {
         let l = self.login.as_ref()?;
         Some(format!(
-            "AUTHENTICATE FIRST: {} {} with {}={} and {}={}; capture the session cookie/token \
-             from the response (success indicator: \"{}\") and reuse it on every subsequent request.",
+            "AUTHENTICATE FIRST: {} {} with {}={} and {}={}. Do not copy the password into findings, \
+             evidence, or logs. Capture the session cookie or token from the response (success \
+             indicator: \"{}\") and reuse it on every subsequent request.",
             l.method, l.url, l.username_field, l.username, l.password_field, l.password, l.success
         ))
     }
 }
 
-/// Perform the login flow now (real HTTP POST) and return an auth header to
-/// reuse on every subsequent request: a `Cookie:` from Set-Cookie, or an
-/// `Authorization: Bearer` from a token in the JSON response. Returns
-/// (auth_header, note). Redirects are not followed so the login response's
-/// Set-Cookie is visible.
+/// Perform the login flow now (real HTTP) and return an auth header to reuse:
+/// `Authorization: Bearer` from a token in the JSON body, or `Cookie:` from
+/// Set-Cookie. Returns `(auth_header, note)`. Redirects are not followed so the
+/// login response's Set-Cookie stays visible.
+///
+/// A form POST first GETs the login page (or `page`) and replays hidden inputs
+/// plus any cookie set on that response, which is what a CSRF-protected form
+/// needs. `content: json` posts `{"<user field>": …, "<pass field>": …}` instead.
+/// The note never includes the password.
 pub async fn login(l: &Login) -> anyhow::Result<(String, String)> {
-    use reqwest::header::SET_COOKIE;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let form: Vec<(String, String)> = vec![
-        (l.username_field.clone(), l.username.clone()),
-        (l.password_field.clone(), l.password.clone()),
-    ];
-    let req = if l.method == "GET" {
-        client.get(&l.url).query(&form)
+    let client = crate::probe::login_client();
+    let json_body = is_json_login(l);
+    let mut jar: Vec<(String, String)> = Vec::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
+
+    if !json_body && !l.method.eq_ignore_ascii_case("GET") {
+        let page = if l.page.trim().is_empty() { l.url.as_str() } else { l.page.trim() };
+        if let Ok(pre) = client.get(page).send().await {
+            absorb_set_cookie(pre.headers(), &mut jar);
+            let html = pre.text().await.unwrap_or_default();
+            let html = if html.len() > 256_000 { html[..256_000].to_string() } else { html };
+            fields.extend(hidden_inputs(&html));
+        }
+    }
+
+    // Operator fields win over a hidden input of the same name.
+    fields.retain(|(n, _)| n != &l.username_field && n != &l.password_field);
+    fields.push((l.username_field.clone(), l.username.clone()));
+    fields.push((l.password_field.clone(), l.password.clone()));
+
+    let mut req = if l.method.eq_ignore_ascii_case("GET") {
+        client.get(&l.url).query(&fields)
+    } else if json_body {
+        let body = serde_json::json!({
+            l.username_field.clone(): l.username.clone(),
+            l.password_field.clone(): l.password.clone(),
+        });
+        client.post(&l.url).json(&body)
     } else {
-        client.post(&l.url).form(&form)
+        client.post(&l.url).form(&fields)
     };
+    if !jar.is_empty() {
+        req = req.header(reqwest::header::COOKIE, jar_header(&jar));
+    }
     let resp = req.send().await?;
     let status = resp.status();
-
-    // 1) session cookies from Set-Cookie on the login response
-    let mut cookie_pairs = Vec::new();
-    for hv in resp.headers().get_all(SET_COOKIE) {
-        if let Ok(s) = hv.to_str() {
-            if let Some(pair) = s.split(';').next() {
-                let p = pair.trim();
-                if !p.is_empty() {
-                    cookie_pairs.push(p.to_string());
-                }
-            }
-        }
-    }
+    absorb_set_cookie(resp.headers(), &mut jar);
     let body = resp.text().await.unwrap_or_default();
 
-    // 2) bearer token from a JSON response body
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-        for k in ["access_token", "token", "jwt", "id_token", "accessToken"] {
-            if let Some(t) = v.get(k).and_then(|x| x.as_str()).filter(|t| !t.is_empty()) {
-                return Ok((format!("Authorization: Bearer {t}"), format!("bearer token from JSON `{k}` (HTTP {status})")));
+    if let Some((token, key)) = json_token(&body) {
+        return Ok((
+            format!("Authorization: Bearer {token}"),
+            format!("bearer token from JSON `{key}` (HTTP {status})"),
+        ));
+    }
+    if !jar.is_empty() {
+        let ok = l.success.is_empty() || body.contains(&l.success) || status.is_redirection() || status.is_success();
+        let note = format!(
+            "session cookie captured (HTTP {status}{})",
+            if ok { "" } else { ", success marker not seen" }
+        );
+        return Ok((format!("Cookie: {}", jar_header(&jar)), note));
+    }
+    anyhow::bail!("login returned no Set-Cookie or token (HTTP {status})")
+}
+
+fn is_json_login(l: &Login) -> bool {
+    matches!(l.content.trim().to_ascii_lowercase().as_str(), "json" | "application/json")
+}
+
+fn absorb_set_cookie(headers: &reqwest::header::HeaderMap, jar: &mut Vec<(String, String)>) {
+    for hv in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(s) = hv.to_str() else { continue };
+        let Some(pair) = s.split(';').next() else { continue };
+        let pair = pair.trim();
+        let Some((n, v)) = pair.split_once('=') else { continue };
+        let n = n.trim();
+        if n.is_empty() { continue; }
+        if let Some(slot) = jar.iter_mut().find(|(k, _)| k == n) {
+            slot.1 = v.trim().to_string();
+        } else {
+            jar.push((n.to_string(), v.trim().to_string()));
+        }
+    }
+}
+
+fn jar_header(jar: &[(String, String)]) -> String {
+    jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+}
+
+/// Hidden `<input>` name/value pairs, in document order. Bounded.
+pub(crate) fn hidden_inputs(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let lower = html.to_lowercase();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find("<input") {
+        let i = start + rel;
+        let tag_end = html[i..].find('>').map(|e| i + e).unwrap_or(html.len());
+        let tag = &html[i..tag_end];
+        let tag_l = tag.to_lowercase();
+        let hidden = tag_l.contains("type=\"hidden\"")
+            || tag_l.contains("type='hidden'")
+            || tag_l.contains("type=hidden");
+        if hidden {
+            let name = html_attr(tag, "name");
+            if !name.is_empty() && out.len() < 20 {
+                out.push((name, html_attr(tag, "value")));
+            }
+        }
+        start = tag_end.max(i + 1);
+        if start >= html.len() { break; }
+    }
+    out
+}
+
+fn html_attr(tag: &str, name: &str) -> String {
+    for q in ['"', '\''] {
+        let key = format!("{name}={q}");
+        if let Some(i) = tag.to_lowercase().find(&key.to_lowercase()) {
+            let rest = &tag[i + key.len()..];
+            if let Some(end) = rest.find(q) {
+                return rest[..end].trim().to_string();
             }
         }
     }
-    if !cookie_pairs.is_empty() {
-        let cookie = cookie_pairs.join("; ");
-        // Soft success check (don't fail hard — many apps 302 on success).
-        let ok = l.success.is_empty() || body.contains(&l.success) || status.is_redirection() || status.is_success();
-        let note = format!("session cookie captured (HTTP {status}{})", if ok { "" } else { ", success marker not seen" });
-        return Ok((format!("Cookie: {cookie}"), note));
+    String::new()
+}
+
+/// Bearer-looking token from a JSON login body. Looks at the top object and
+/// one nested object (`data`, `result`, `user`, `auth`) so `{data:{token}}`
+/// is picked up without walking arbitrary secrets.
+fn json_token(body: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    token_in(&v).or_else(|| {
+        for key in ["data", "result", "user", "auth"] {
+            if let Some(found) = v.get(key).and_then(token_in) {
+                return Some(found);
+            }
+        }
+        None
+    })
+}
+
+fn token_in(v: &serde_json::Value) -> Option<(String, String)> {
+    for k in ["access_token", "token", "jwt", "id_token", "accessToken"] {
+        if let Some(t) = v.get(k).and_then(|x| x.as_str()).filter(|t| !t.is_empty()) {
+            return Some((t.to_string(), k.to_string()));
+        }
     }
-    anyhow::bail!("login returned no Set-Cookie or token (HTTP {status})")
+    None
+}
+
+fn strip_bearer(v: &str) -> String {
+    let t = v.trim();
+    t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")).unwrap_or(t).trim().to_string()
+}
+
+fn strip_cookie_prefix(v: &str) -> String {
+    let t = v.trim();
+    if t.to_ascii_lowercase().starts_with("cookie:") {
+        t.split_once(':').map(|(_, r)| r.trim().to_string()).unwrap_or_default()
+    } else {
+        t.to_string()
+    }
+}
+
+/// `user:password` → an HTTP basic header. The password may contain colons.
+fn basic_userpass(raw: &str) -> Option<String> {
+    let (u, p) = raw.split_once(':')?;
+    let u = u.trim();
+    if u.is_empty() { return None; }
+    Some(crate::session::basic_authorization(u, p))
 }
 
 fn unquote(s: &str) -> String {
@@ -577,6 +748,7 @@ fn unquote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     fn write_tmp(name: &str, body: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("ns_creds_{}_{}.yaml", name, std::process::id()));
@@ -654,5 +826,149 @@ sample_values:
         assert_eq!(c.roles.len(), 1);
         assert_eq!(c.roles[0].name, "admin");
         assert!(!c.authz_matrix_ready(), "one identity, one tier → not ready");
+    }
+
+    #[test]
+    fn basic_block_becomes_an_authorization_header_without_the_password_in_plaintext() {
+        let yaml = "basic:\n  username: alice\n  password: s3cr3t-unique\n";
+        let p = write_tmp("basic", yaml);
+        let c = Creds::load(&p).expect("basic block should parse");
+        std::fs::remove_file(&p).ok();
+        let h = c.auth_header().expect("basic header");
+        assert!(h.starts_with("Authorization: Basic "));
+        assert!(!h.contains("s3cr3t-unique"), "the header is base64, not user:pass in the clear");
+        let token = h.trim_start_matches("Authorization: Basic ");
+        let raw = base64::engine::general_purpose::STANDARD.decode(token).unwrap();
+        assert_eq!(String::from_utf8(raw).unwrap(), "alice:s3cr3t-unique");
+        let described = crate::session::describe_line(&h);
+        assert!(described.contains("alice"));
+        assert!(!described.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn one_line_basic_and_role_basic_parse() {
+        let yaml = "basic: bob:pa:ss\nuser:\n  basic: carol:secret\n";
+        let p = write_tmp("basic2", yaml);
+        let c = Creds::load(&p).expect("parse");
+        std::fs::remove_file(&p).ok();
+        let h = c.auth_header().unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(h.trim_start_matches("Authorization: Basic "))
+            .unwrap();
+        assert_eq!(String::from_utf8(raw).unwrap(), "bob:pa:ss");
+        let role = c.roles.iter().find(|r| r.name == "user").unwrap();
+        let rh = role.header_line().unwrap();
+        assert!(rh.starts_with("Authorization: Basic "));
+        assert!(!rh.contains("secret"));
+    }
+
+    #[test]
+    fn username_password_without_login_url_is_basic() {
+        let id = Identity { name: "ops".into(), username: "ops".into(), password: "pw".into(), ..Default::default() };
+        let h = id.header_line().unwrap();
+        assert!(h.starts_with("Authorization: Basic "));
+        let with_login = Identity { login_url: "https://app/login".into(), ..id };
+        assert!(with_login.header_line().is_none(), "a login URL is a form flow, not basic");
+    }
+
+    #[test]
+    fn hidden_inputs_keep_csrf_fields() {
+        let html = r#"<form><input type="hidden" name="_csrf" value="tok123"><input type="text" name="user"><input type="hidden" name="next" value="/home"></form>"#;
+        let h = hidden_inputs(html);
+        assert_eq!(h, vec![("_csrf".into(), "tok123".into()), ("next".into(), "/home".into())]);
+    }
+
+    #[tokio::test]
+    async fn form_login_replays_csrf_and_captures_the_session_cookie() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let n = match sock.read(&mut tmp).await { Ok(0) | Err(_) => break, Ok(n) => n };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        let cl = header.lines().find_map(|l| {
+                            l.trim().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+                        });
+                        if buf.len() - (pos + 4) >= cl.unwrap_or(0) { break; }
+                    }
+                    if buf.len() > 64_000 { break; }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                seen2.lock().await.push(req.clone());
+                let resp: Vec<u8> = if req.starts_with("GET") {
+                    let html = b"<form><input type=\"hidden\" name=\"_csrf\" value=\"tok123\"><input name=\"user\"></form>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: csrf=aaa; Path=/\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    ).into_bytes().into_iter().chain(html.iter().copied()).collect()
+                } else {
+                    b"HTTP/1.1 302 Found\r\nSet-Cookie: sid=sess123; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                };
+                let _ = sock.write_all(&resp).await;
+            }
+        });
+        let l = Login {
+            url: format!("http://{addr}/login"),
+            method: "POST".into(),
+            username_field: "username".into(),
+            password_field: "password".into(),
+            username: "admin".into(),
+            password: "s3cr3t-login".into(),
+            success: String::new(),
+            content: "form".into(),
+            page: String::new(),
+        };
+        let (hdr, note) = login(&l).await.expect("login");
+        assert_eq!(hdr, "Cookie: csrf=aaa; sid=sess123");
+        assert!(!note.contains("s3cr3t-login"));
+        let posts: Vec<String> = seen.lock().await.iter().filter(|r| r.starts_with("POST")).cloned().collect();
+        assert_eq!(posts.len(), 1, "expected one POST, saw {:?}", seen.lock().await.iter().map(|r| r.lines().next()).collect::<Vec<_>>());
+        let post = &posts[0];
+        assert!(post.contains("_csrf=tok123"), "csrf hidden field was not replayed: {post}");
+        assert!(post.to_lowercase().contains("cookie:") && post.contains("csrf=aaa"), "pre-login cookie was not sent: {post}");
+        assert!(post.contains("username=admin"));
+    }
+
+    #[tokio::test]
+    async fn json_login_captures_a_nested_bearer_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = br#"{"data":{"access_token":"jwt-from-login"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                std::str::from_utf8(body).unwrap()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let l = Login {
+            url: format!("http://{addr}/api/login"),
+            method: "POST".into(),
+            username_field: "email".into(),
+            password_field: "password".into(),
+            username: "a@b.c".into(),
+            password: "pw".into(),
+            success: String::new(),
+            content: "json".into(),
+            page: String::new(),
+        };
+        let (hdr, note) = login(&l).await.expect("json login");
+        assert_eq!(hdr, "Authorization: Bearer jwt-from-login");
+        assert!(note.contains("access_token"));
+        assert!(!note.contains("pw"));
     }
 }

@@ -829,10 +829,10 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
             "/auth" => {
                 if arg.is_empty() {
                     match s.auth.clone() {
-                        Some(a) => println!("  auth: {a}"),
+                        Some(a) => println!("  auth: {} (value hidden)", harness::session::describe_line(&a)),
                         None => println!("  auth: (none) — /auth <header> · or roles: /auth admin <hdr> · /auth user <hdr>"),
                     }
-                    for (n, v) in &s.roles { println!("    role {n}: {v}"); }
+                    for (n, v) in &s.roles { println!("    role {n}: {} (value hidden)", harness::session::describe_line(v)); }
                     if s.roles.len() >= 2 { println!("  \x1b[2m{} identities → access-control testing (IDOR/BOLA/BFLA) on /run\x1b[0m", s.roles.len()); }
                 }
                 else if arg == "clear" { s.auth = None; s.roles.clear(); println!("  auth + roles cleared"); }
@@ -847,10 +847,13 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
                         let val = normalize_auth(rest);
                         s.roles.retain(|(n, _)| n != first);
                         s.roles.push((first.to_string(), val.clone()));
-                        if s.auth.is_none() { s.auth = Some(val); } // first role also = primary session
-                        println!("  role '{first}' set ({} identit{}) — test both scenarios on /run", s.roles.len(), if s.roles.len() == 1 { "y" } else { "ies" });
+                        if s.auth.is_none() { s.auth = Some(val.clone()); } // first role also = primary session
+                        println!("  role '{first}' set ({}) — {} identit{} — test both scenarios on /run",
+                            harness::session::describe_line(&val), s.roles.len(), if s.roles.len() == 1 { "y" } else { "ies" });
                     } else {
-                        s.auth = Some(arg.to_string()); println!("  auth set: {arg}");
+                        let val = normalize_auth(arg);
+                        s.auth = Some(val.clone());
+                        println!("  auth set ({})", harness::session::describe_line(&val));
                     }
                 }
             }

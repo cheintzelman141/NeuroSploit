@@ -101,10 +101,21 @@ pub struct Probe {
 /// Shared with `crate::replay` so every request the harness itself makes is
 /// shaped the same way and is attributable to NeuroSploit.
 pub fn http_client() -> reqwest::Client {
-    client()
+    // Follow redirects, and attach the operator's target session when one is
+    // installed. This is the client every harness request (probe, CAG, replay,
+    // sourcemap harvest) shares, so authenticated testing does not depend on
+    // the model remembering to add a header.
+    build_http_client(&crate::session::header_map(), true)
 }
 
-fn client() -> reqwest::Client {
+/// Login handshake client: no session headers (we are acquiring the session)
+/// and no redirect following, so the login response's Set-Cookie is visible.
+/// Still honors the proxy, the identifying User-Agent, and invalid test certs.
+pub fn login_client() -> reqwest::Client {
+    build_http_client(&reqwest::header::HeaderMap::new(), false)
+}
+
+fn build_http_client(extra: &reqwest::header::HeaderMap, follow_redirects: bool) -> reqwest::Client {
     let ua = std::env::var("NEUROSPLOIT_UA").ok().filter(|v| !v.trim().is_empty())
         .unwrap_or_else(crate::pipeline::default_user_agent);
     // Redirects are followed, but a redirect to a private/loopback address is
@@ -112,23 +123,31 @@ fn client() -> reqwest::Client {
     // otherwise chase it off the authorized surface. Normal cross-host
     // redirects between public hosts are still followed (the scope layer judges
     // the findings; this only stops the network-level pivot).
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.stop();
-        }
-        let host = crate::netguard::normalize_host(attempt.url().host_str().unwrap_or(""));
-        if let Some(ip) = crate::netguard::parse_ip_any(&host) {
-            if crate::netguard::is_private(&ip) {
+    let redirect = if follow_redirects {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
                 return attempt.stop();
             }
-        }
-        attempt.follow()
-    });
+            let host = crate::netguard::normalize_host(attempt.url().host_str().unwrap_or(""));
+            if let Some(ip) = crate::netguard::parse_ip_any(&host) {
+                if crate::netguard::is_private(&ip) {
+                    return attempt.stop();
+                }
+            }
+            attempt.follow()
+        })
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    let mut headers = crate::pipeline::default_scan_headers();
+    for (k, v) in extra.iter() {
+        headers.insert(k, v.clone());
+    }
     let mut b = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(if follow_redirects { 15 } else { 30 }))
         .danger_accept_invalid_certs(true)
         .redirect(redirect)
-        .default_headers(crate::pipeline::default_scan_headers())
+        .default_headers(headers)
         .user_agent(ua);
     if let Ok(p) = std::env::var("NEUROSPLOIT_PROXY") {
         if !p.trim().is_empty() {
@@ -266,7 +285,10 @@ pub async fn probe_in_scope(target: &str, policy: &crate::scope::ScopePolicy) ->
 
 pub async fn probe(target: &str) -> Probe {
     let mut p = Probe { url: target.to_string(), ..Default::default() };
-    let c = client();
+    if let Some(summary) = crate::session::summary() {
+        p.notes.push(format!("authenticated session attached ({summary})"));
+    }
+    let c = http_client();
 
     let resp = match c.get(target).send().await {
         Ok(r) => r,
@@ -489,6 +511,24 @@ mod tests {
         assert!(reg.has_csrf, "hidden csrf_token should be detected");
         assert!(reg.fields.iter().any(|(n, t)| n == "password" && t == "password"));
         assert_eq!(forms[1].kind, "search");
+    }
+
+    #[test]
+    fn an_explicit_authorization_replaces_the_session_default() {
+        let mut extra = reqwest::header::HeaderMap::new();
+        extra.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("Bearer session-token"),
+        );
+        let c = super::build_http_client(&extra, true);
+        let req = c
+            .get("https://example.test/private")
+            .header("authorization", "Bearer other-identity")
+            .build()
+            .unwrap();
+        let values: Vec<_> = req.headers().get_all("authorization").iter().collect();
+        assert_eq!(values.len(), 1, "a second identity must replace the session, not append to it: {values:?}");
+        assert_eq!(values[0], "Bearer other-identity");
     }
 
     #[test]

@@ -39,7 +39,11 @@ neurosploit run http://testphp.vulnweb.com/ --model anthropic:claude-opus-4-8 --
 git clone https://github.com/digininja/DVWA /tmp/DVWA\n  \
 neurosploit whitebox /tmp/DVWA --subscription --model anthropic:claude-opus-4-8 -v\n\n  \
 # Offline pipeline self-test (no keys/login)\n  \
-neurosploit run http://testphp.vulnweb.com/ --offline\n\n\
+neurosploit run http://testphp.vulnweb.com/ --offline\n\n  \
+# Authenticated testing — basic, bearer, cookie, or a creds.yaml login/jwt\n  \
+neurosploit run https://app.example/ --basic-user alice --basic-pass \"$PASS\"\n  \
+neurosploit run https://app.example/ --bearer \"$TOKEN\"\n  \
+neurosploit run https://app.example/ --creds creds.yaml\n\n\
 TIP: run inside Kali Linux (or `docker run -it kalilinux/kali-rolling`) so curl/nmap/rustscan/ffuf are available."
 )]
 struct Cli {
@@ -221,14 +225,41 @@ struct Cli {
     no_sandbox: bool,
 }
 
+/// How the operator hands the target a credential. Flags win over `creds.yaml`,
+/// which wins over the environment. The values are not printed.
+#[derive(clap::Args, Clone, Default)]
+struct WebAuthArgs {
+    /// Header sent to the target, e.g. `Authorization: Bearer <token>` or
+    /// `Cookie: session=…`. A value with no colon is sent as a bearer token.
+    /// Also read from NEUROSPLOIT_AUTH when no credential was given another way.
+    #[arg(long = "auth")]
+    auth: Option<String>,
+    /// Bearer/JWT token. Sent as `Authorization: Bearer <token>`.
+    /// Also NEUROSPLOIT_BEARER.
+    #[arg(long)]
+    bearer: Option<String>,
+    /// Session cookie, e.g. `session=abc; role=user`. Sent as `Cookie:`.
+    /// Also NEUROSPLOIT_COOKIE.
+    #[arg(long)]
+    cookie: Option<String>,
+    /// HTTP Basic username. Pair with --basic-pass. Also NEUROSPLOIT_BASIC_USER.
+    #[arg(long = "basic-user")]
+    basic_user: Option<String>,
+    /// HTTP Basic password. Also NEUROSPLOIT_BASIC_PASSWORD. Not printed.
+    #[arg(long = "basic-pass")]
+    basic_pass: Option<String>,
+}
+
 /// Flags shared by the infrastructure-style engagements (network · ad · cloud).
 #[derive(clap::Args, Clone)]
 struct InfraArgs {
     #[arg(long = "model")]
     models: Vec<String>,
-    /// Credentials YAML (ssh / windows / ad / cloud blocks).
+    /// Credentials YAML (ssh / windows / ad / cloud blocks, or web basic/jwt/cookie/login).
     #[arg(long)]
     creds: Option<String>,
+    #[command(flatten)]
+    web_auth: WebAuthArgs,
     #[arg(long)]
     focus: Option<String>,
     #[arg(long, default_value_t = 0)]
@@ -286,9 +317,11 @@ enum Cmd {
         /// Auto-registers the right MCP server and tool allowlist for the test type.
         #[arg(long = "mcp-profile")]
         mcp_profile: Option<String>,
-        /// Credentials YAML for authenticated testing (jwt/header/cookie/login).
+        /// Credentials file: jwt/bearer, header, cookie, HTTP basic, or a login flow.
         #[arg(long)]
         creds: Option<String>,
+        #[command(flatten)]
+        web_auth: WebAuthArgs,
         /// Free-text focus, e.g. "injection and broken access control".
         #[arg(long)]
         focus: Option<String>,
@@ -766,9 +799,11 @@ enum Cmd {
         url: String,
         #[arg(long = "model")]
         models: Vec<String>,
-        /// Credentials YAML for authenticated testing (jwt/header/cookie/login).
+        /// Credentials file: jwt/bearer, header, cookie, HTTP basic, or a login flow.
         #[arg(long)]
         creds: Option<String>,
+        #[command(flatten)]
+        web_auth: WebAuthArgs,
         /// Free-text focus, e.g. "injection and broken access control".
         #[arg(long)]
         focus: Option<String>,
@@ -810,6 +845,8 @@ enum Cmd {
         repo: Option<String>,
         #[arg(long)]
         creds: Option<String>,
+        #[command(flatten)]
+        web_auth: WebAuthArgs,
         #[arg(long)]
         focus: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -881,9 +918,11 @@ enum Cmd {
         target: String,
         #[arg(long = "model")]
         models: Vec<String>,
-        /// Credentials YAML (ssh / windows / ad blocks).
+        /// Credentials YAML (ssh / windows / ad blocks, or web basic/jwt/cookie/login).
         #[arg(long)]
         creds: Option<String>,
+        #[command(flatten)]
+        web_auth: WebAuthArgs,
         #[arg(long)]
         focus: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -909,9 +948,8 @@ enum Cmd {
         url: String,
         #[arg(long = "model")]
         models: Vec<String>,
-        /// Auth header for the AI endpoint (e.g. 'Authorization: Bearer <key>').
-        #[arg(long)]
-        auth: Option<String>,
+        #[command(flatten)]
+        web_auth: WebAuthArgs,
         /// Free-text focus, e.g. "prompt injection and excessive agency".
         #[arg(long)]
         focus: Option<String>,
@@ -1543,7 +1581,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Internal { graph, scaffold, from, expand, mermaid, save } => {
             handle_internal(graph.as_deref(), scaffold.as_deref(), &from, expand, mermaid, save.as_deref())?
         }
-        Cmd::Run { url, models, max_agents, vote_n, chain_depth, recon, quick, offline, subscription, mcp, mcp_profile, creds, focus, objective, out_of_scope, in_scope, scope_file, environment, policy, budget, token_limit, deep_test_limit, coverage_first, depth_first, sample_per_route, revalidate_poc, compliance, jira, only, all_agents, verbose, autonomy, reactive } => {
+        Cmd::Run { url, models, max_agents, vote_n, chain_depth, recon, quick, offline, subscription, mcp, mcp_profile, creds, web_auth, focus, objective, out_of_scope, in_scope, scope_file, environment, policy, budget, token_limit, deep_test_limit, coverage_first, depth_first, sample_per_route, revalidate_poc, compliance, jira, only, all_agents, verbose, autonomy, reactive } => {
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             // A wildcard target (`*.zoom.us`) is domain-wide: seed recon with the
             // apex (a literal `*.zoom.us` has no DNS record to probe) and widen
@@ -1615,7 +1653,11 @@ async fn main() -> anyhow::Result<()> {
             cfg.engagement = cli.engagement.clone();
             if cfg.no_validate { std::env::set_var("NEUROSPLOIT_NO_VALIDATE", "1"); }
             if cfg.stealth && cfg.recon_intensity > 2 { cfg.recon_intensity = 2; }
-            apply_creds(&mut cfg, creds.as_deref()).await;
+            apply_web_auth_flags(&mut cfg, &web_auth);
+            // `--creds` and an economy-exported creds file both become the
+            // session. Flags already stored on cfg.auth stay in front of either.
+            let creds_for_session = creds.clone().or(cfg.creds_file.clone());
+            apply_creds(&mut cfg, creds_for_session.as_deref()).await;
             let out = run_engagement(&base, cfg, mcp, false).await?;
             print_findings(&out);
             if let Some(code) = &out.denied { anyhow::bail!("{code}"); }
@@ -1643,7 +1685,7 @@ async fn main() -> anyhow::Result<()> {
             let ig = harness::integrations::Integrations::load(&repl::proj_dir());
             post_integrations(&ig, &path, &out, jira, false, None).await;
         }
-        Cmd::Greybox { repo, url, models, creds, focus, max_agents, vote_n, chain_depth, recon, quick, research, offline, subscription, mcp, only, verbose } => {
+        Cmd::Greybox { repo, url, models, creds, web_auth, focus, max_agents, vote_n, chain_depth, recon, quick, research, offline, subscription, mcp, only, verbose } => {
             let repo = resolve_source(&base, &repo)?; // local path OR github URL/owner/repo
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             let mut cfg = RunConfig::new(&url);
@@ -1666,11 +1708,12 @@ async fn main() -> anyhow::Result<()> {
             if !models.is_empty() {
                 cfg.models = models;
             }
+            apply_web_auth_flags(&mut cfg, &web_auth);
             apply_creds(&mut cfg, creds.as_deref()).await;
             let out = run_greybox_engagement(&base, cfg, mcp).await?;
             print_findings(&out);
         }
-        Cmd::Tui { url, models, repo, creds, focus, max_agents, vote_n, chain_depth, recon, subscription, mcp } => {
+        Cmd::Tui { url, models, repo, creds, web_auth, focus, max_agents, vote_n, chain_depth, recon, subscription, mcp } => {
             let repo = match repo { Some(r) => Some(resolve_source(&base, &r)?), None => None }; // github URL ok
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             let mut cfg = RunConfig::new(&url);
@@ -1685,6 +1728,7 @@ async fn main() -> anyhow::Result<()> {
             if !models.is_empty() {
                 cfg.models = models;
             }
+            apply_web_auth_flags(&mut cfg, &web_auth);
             apply_creds(&mut cfg, creds.as_deref()).await;
             let mode = if repo.is_some() { Mode::Grey } else { Mode::Black };
             tui::run(&base, cfg, mcp, mode).await?;
@@ -1735,7 +1779,7 @@ async fn main() -> anyhow::Result<()> {
             let out = run_mode(&base, cfg, false, Mode::Container).await?;
             print_findings(&out);
         }
-        Cmd::Host { target, models, creds, focus, max_agents, vote_n, chain_depth, recon, offline, subscription, verbose } => {
+        Cmd::Host { target, models, creds, web_auth, focus, max_agents, vote_n, chain_depth, recon, offline, subscription, verbose } => {
             let mut cfg = RunConfig::new(&target);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
@@ -1748,6 +1792,7 @@ async fn main() -> anyhow::Result<()> {
             if !models.is_empty() {
                 cfg.models = models;
             }
+            apply_web_auth_flags(&mut cfg, &web_auth);
             apply_creds(&mut cfg, creds.as_deref()).await;
             // Wire the session authorization (scope / environment / policy) into
             // the engagement. Without this, --session-in-scope is parsed but never
@@ -1779,7 +1824,7 @@ async fn main() -> anyhow::Result<()> {
             let out = run_mode(&base, cfg, false, Mode::Host).await?;
             print_findings(&out);
         }
-        Cmd::Aitest { url, models, auth, focus, max_agents, vote_n, offline, subscription, verbose } => {
+        Cmd::Aitest { url, models, web_auth, focus, max_agents, vote_n, offline, subscription, verbose } => {
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             let mut cfg = RunConfig::new(&url);
             cfg.max_agents = max_agents;
@@ -1788,7 +1833,8 @@ async fn main() -> anyhow::Result<()> {
             cfg.subscription = subscription;
             cfg.verbose = verbose;
             cfg.instructions = focus;
-            cfg.auth = auth;
+            apply_web_auth_flags(&mut cfg, &web_auth);
+            apply_creds(&mut cfg, None).await;
             cfg.sandbox = cli.sandbox.clone();
             cfg.neo4j = cli.neo4j.clone();
             cfg.stealth = cli.stealth;
@@ -1899,10 +1945,6 @@ pub(crate) fn now_ts_pub() -> u64 { now_ts() }
 pub(crate) fn sanitize_pub(s: &str) -> String { sanitize(s) }
 pub(crate) fn write_status_pub(workdir: &Path, state: &str, extra: &str) { write_status(workdir, state, extra); }
 
-/// Load a creds.yaml into the run config. Direct material (jwt/header/cookie) is
-/// used as-is; a `login:` flow is EXECUTED now (real HTTP) to capture a live
-/// session cookie/token. If the auto-login fails, fall back to instructing the
-/// agents to authenticate themselves.
 /// The engagement config shared by `network`, `ad` and `cloud`: same wiring as
 /// `host`, plus the profile that decides which agents apply.
 async fn build_infra_cfg(cli: &Cli, target: &str, a: InfraArgs, profile: &str) -> anyhow::Result<RunConfig> {
@@ -1919,6 +1961,7 @@ async fn build_infra_cfg(cli: &Cli, target: &str, a: InfraArgs, profile: &str) -
     if !a.models.is_empty() {
         cfg.models = a.models;
     }
+    apply_web_auth_flags(&mut cfg, &a.web_auth);
     apply_creds(&mut cfg, a.creds.as_deref()).await;
     apply_authorization(
         &mut cfg,
@@ -1965,16 +2008,76 @@ fn cloud_credentials_missing(provider: &str) -> Option<String> {
     if ok { None } else { Some(format!("no {provider} credentials found. {hint}")) }
 }
 
+/// CLI flags for the target credential. Does not override an auth header
+/// already stored on `cfg`. The value is not printed.
+fn apply_web_auth_flags(cfg: &mut RunConfig, a: &WebAuthArgs) {
+    if cfg.auth.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return;
+    }
+    match harness::session::pick_auth(harness::session::AuthInputs {
+        auth: a.auth.as_deref(),
+        bearer: a.bearer.as_deref(),
+        cookie: a.cookie.as_deref(),
+        basic_user: a.basic_user.as_deref(),
+        basic_pass: a.basic_pass.as_deref(),
+    }) {
+        harness::session::AuthPick::Header(h) => {
+            println!("  [*] target auth from flags ({})", harness::session::describe_line(&h));
+            cfg.auth = Some(h);
+        }
+        harness::session::AuthPick::IncompleteBasic => {
+            eprintln!("  [!] HTTP basic auth needs both --basic-user and --basic-pass");
+        }
+        harness::session::AuthPick::None => {}
+    }
+}
+
+/// Environment fallback, used only when flags and `creds.yaml` did not supply
+/// a target credential. `NEUROSPLOIT_AUTH`, `NEUROSPLOIT_BEARER`,
+/// `NEUROSPLOIT_COOKIE`, or `NEUROSPLOIT_BASIC_USER` + `NEUROSPLOIT_BASIC_PASSWORD`.
+fn apply_auth_env(cfg: &mut RunConfig) {
+    if cfg.auth.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return;
+    }
+    match harness::session::pick_auth_env() {
+        harness::session::AuthPick::Header(h) => {
+            println!("  [*] target auth from environment ({})", harness::session::describe_line(&h));
+            cfg.auth = Some(h);
+        }
+        harness::session::AuthPick::IncompleteBasic => {
+            eprintln!("  [!] HTTP basic auth needs both NEUROSPLOIT_BASIC_USER and NEUROSPLOIT_BASIC_PASSWORD");
+        }
+        harness::session::AuthPick::None => {}
+    }
+}
+
+/// Load a creds.yaml into the run config. Direct material (basic/jwt/header/cookie)
+/// is used as-is; a `login:` flow is executed now (real HTTP) to capture a live
+/// session cookie or token. If the auto-login fails, the agents are instructed
+/// to authenticate themselves. Environment variables fill `cfg.auth` only when
+/// flags and the file did not.
 pub(crate) async fn apply_creds(cfg: &mut RunConfig, path: Option<&str>) {
-    let Some(p) = path else { return };
+    if let Some(p) = path {
+        apply_creds_file(cfg, p).await;
+    }
+    apply_auth_env(cfg);
+}
+
+async fn apply_creds_file(cfg: &mut RunConfig, p: &str) {
     let Some(c) = harness::creds::Creds::load(Path::new(p)) else {
         eprintln!("  [!] no usable credentials in {p}");
         return;
     };
     println!("  [*] loaded credentials from {p}");
     cfg.creds_path = Some(p.to_string());
+    if cfg.creds_file.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        cfg.creds_file = Some(p.to_string());
+    }
     if cfg.auth.is_none() {
-        cfg.auth = c.auth_header();
+        if let Some(h) = c.auth_header() {
+            println!("  [*] web auth from file ({})", harness::session::describe_line(&h));
+            cfg.auth = Some(h);
+        }
     }
     // Multiple identities/roles → access-control testing (IDOR/BOLA/BFLA/privesc).
     if let Some(ri) = c.roles_instruction() {
